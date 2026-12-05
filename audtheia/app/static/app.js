@@ -5408,7 +5408,15 @@
           function check() {
             tries += 1;
             apiGet("/reports").then(function (r) {
-              var fresh = ((r && r.bundles) || []).some(function (b) { return !known[b.name]; });
+              // Ready means the new report holds every file asked for, not only
+              // that its folder exists: the folder appears before its files do.
+              var fresh = ((r && r.bundles) || []).some(function (b) {
+                if (known[b.name]) { return false; }
+                var files = b.files || [];
+                var hasPdf = files.indexOf("report.pdf") !== -1;
+                var hasCsv = files.some(function (f) { return f.indexOf("csv/") === 0; });
+                return (formats.indexOf("pdf") === -1 || hasPdf) && (formats.indexOf("csv") === -1 || hasCsv);
+              });
               if (fresh) {
                 note.textContent = "The report is ready below.";
                 submit.disabled = false;
