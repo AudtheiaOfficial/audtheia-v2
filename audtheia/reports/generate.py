@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import csv
 import dataclasses
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, tzinfo
 from pathlib import Path
@@ -169,6 +170,12 @@ class ObservationRecord:
     environment: list[dict] = field(default_factory=list)
     verification: Optional[dict] = None
     interpretations: list[dict] = field(default_factory=list)
+    # The expert verdict standing on each detection, keyed by detection id. A
+    # verdict is a person's judgement of a model's call; it sits beside the call
+    # and never replaces it.
+    reviews: dict = field(default_factory=dict)
+    # The newest verdict given to the event as a whole, if any.
+    event_review: Optional[dict] = None
 
 
 @dataclass
@@ -388,6 +395,67 @@ def _taxon_name(detection: dict, book=None) -> str:
     return shown
 
 
+def _resolve_reviews(children: list, corrections: list) -> tuple:
+    """The expert verdict standing on each detection of one event.
+
+    corrections arrive newest first. A verdict naming a detection is that
+    detection's verdict. A verdict on the whole event applies to its detection
+    when the event holds only one, and a whole-event rejection, meaning nothing
+    was there, applies to every detection. A whole-event confirmation or
+    correction on an event with several detections cannot say which species it
+    meant, so it applies to none of them, as model trust already reads it.
+    Returns (verdicts by detection id, the newest whole-event verdict).
+    """
+    newest: dict = {}
+    for row in corrections:
+        newest.setdefault(row.get("detection_id"), row)
+    event_row = newest.get(None)
+    out: dict = {}
+    for det in children:
+        row = newest.get(det.get("id"))
+        if row is None and event_row is not None:
+            if len(children) == 1 or event_row.get("verdict") == "reject":
+                row = event_row
+        if row is not None:
+            out[det.get("id")] = row
+    return out, event_row
+
+
+def _corrected_identity(row: dict, book) -> Optional[dict]:
+    """The identity an expert's correction names."""
+    if book is None:
+        key = row.get("corrected_gbif_usage_key") or row.get("corrected_scientific_name")
+        return {"key": str(key), "scientific_name": row.get("corrected_scientific_name")} if key else None
+    return book.identify({"gbif_usage_key": row.get("corrected_gbif_usage_key"),
+                          "scientific_name": row.get("corrected_scientific_name"),
+                          "common_name": row.get("corrected_common_name")})
+
+
+def _review_text(rec: "ObservationRecord", det: dict, book) -> str:
+    """One plain sentence for the expert's verdict on one detection."""
+    row = rec.reviews.get(det.get("id"))
+    if row is None:
+        if rec.event_review is not None and (len(rec.vision_detections) + len(rec.audio_detections)) > 1:
+            return ("not yet reviewed for this species; the event was reviewed as a whole, which does not "
+                    "say which species was meant")
+        return "not yet reviewed"
+    when = str(row.get("corrected_at") or "")[:10]
+    suffix = f", {when}" if when else ""
+    verdict = row.get("verdict")
+    if verdict == "confirm":
+        return "confirmed by an expert" + suffix
+    if verdict == "relabel":
+        ident = _corrected_identity(row, book)
+        name = (book.display(ident) if (book is not None and ident) else
+                row.get("corrected_scientific_name") or row.get("corrected_gbif_usage_key"))
+        return f"corrected by an expert to {name}" + suffix
+    if verdict == "reject":
+        if row.get("detection_id") is None:
+            return "rejected by an expert: no organism present" + suffix
+        return "rejected by an expert: this species was not present" + suffix
+    return f"reviewed by an expert ({verdict})" + suffix
+
+
 def _taxon_key(detection: dict) -> Optional[str]:
     """The key a detection's taxon is counted under: its identity, else its label as written."""
     ident = detection.get("identity")
@@ -522,6 +590,12 @@ class ReportGenerator:
                 c["identity"] = book.identify(c)
             vision = [c for c in children if c.get("modality") == "vision"]
             audio = [c for c in children if c.get("modality") == "audio"]
+            try:
+                corrections = db.corrections_for_observation(oid)
+            except sqlite3.OperationalError:
+                # A database that predates expert review has no verdicts to show.
+                corrections = []
+            reviews, event_review = _resolve_reviews(children, corrections)
             records.append(
                 ObservationRecord(
                     observation=obs,
@@ -530,6 +604,8 @@ class ReportGenerator:
                     environment=db.list_environmental_readings(oid),
                     verification=db.get_observation_verification(oid),
                     interpretations=db.list_interpretations(oid),
+                    reviews=reviews,
+                    event_review=event_review,
                 )
             )
 
@@ -721,6 +797,39 @@ def _compute_analytics(records: list[ObservationRecord], telemetry: list[Telemet
 
     split = verdicts.split_counts((rec.observation, rec.verification) for rec in records)
 
+    # The record after expert review: a rejected call is dropped, a corrected one
+    # counts as the species the expert named, a confirmed one as itself, and a
+    # call nobody has reviewed yet is counted apart rather than assumed right.
+    review_counts = {"confirmed": 0, "corrected": 0, "rejected": 0, "not_reviewed": 0}
+    reviewed_events: dict[str, int] = {}
+    reviewed_names: dict[str, str] = {}
+    for rec in records:
+        seen_reviewed: set[str] = set()
+        for det in list(rec.vision_detections) + list(rec.audio_detections):
+            row = rec.reviews.get(det.get("id"))
+            verdict = row.get("verdict") if row else None
+            if verdict == "reject":
+                review_counts["rejected"] += 1
+                continue
+            if verdict == "relabel":
+                review_counts["corrected"] += 1
+                ident = _corrected_identity(row, book)
+            elif verdict == "confirm":
+                review_counts["confirmed"] += 1
+                ident = det.get("identity")
+            else:
+                review_counts["not_reviewed"] += 1
+                continue
+            key = (ident or {}).get("key") or _taxon_key(det)
+            if not key:
+                continue
+            if key not in reviewed_names:
+                reviewed_names[key] = (book.display(ident) if (book is not None and ident)
+                                       else taxon_display.get(key, key))
+            if key not in seen_reviewed:
+                seen_reviewed.add(key)
+                reviewed_events[key] = reviewed_events.get(key, 0) + 1
+
     return {
         "total_events": total_events,
         "events_by_trigger_source": by_trigger,
@@ -729,6 +838,10 @@ def _compute_analytics(records: list[ObservationRecord], telemetry: list[Telemet
         # gate are different claims, so no pooled verified count is kept.
         "verification_by_gate": split,
         "species_richness": len(taxon_events),
+        "detection_reviews": review_counts,
+        "reviewed_species_richness": len(reviewed_events),
+        "reviewed_taxon_event_counts": reviewed_events,
+        "reviewed_taxon_display_names": reviewed_names,
         "unresolved_taxa": sorted(unresolved),
         "kept_taxa": sorted(kept),
         "detections_by_modality": detections_by_modality,
@@ -906,12 +1019,15 @@ def _rows_observations(model: ReportModel):
         ]
 
 
+# The expert's verdict on each detection, kept beside the model's call.
+_REVIEW_COLUMNS = ["expert_verdict", "expert_gbif_usage_key", "expert_scientific_name", "expert_reviewed_at_utc"]
+
 _DETECTION_HEADER = [
     "observation_id", "detection_id", "modality",
     "gbif_usage_key", "scientific_name", "common_name", "confidence",
     "data_source", "status", "bbox_x", "bbox_y", "bbox_w", "bbox_h",
     "identity_key", "identity_scientific_name", "identity_display", "identity_method",
-]
+] + _REVIEW_COLUMNS
 
 # The identity columns are derived at report time from the raw label in the
 # columns before them; the raw label is never altered.
@@ -926,6 +1042,19 @@ def _identity_cells(model: ReportModel, det: dict) -> list:
     return [ident.get("key"), ident.get("scientific_name"), shown, ident.get("method")]
 
 
+def _review_cells(rec: "ObservationRecord", det: dict) -> list:
+    """The expert's verdict on one detection, beside the model's call."""
+    row = rec.reviews.get(det.get("id"))
+    if row is None:
+        return ["not_reviewed", None, None, None]
+    verdict = {"confirm": "confirmed", "relabel": "corrected", "reject": "rejected"}.get(row.get("verdict"),
+                                                                                       row.get("verdict"))
+    if row.get("verdict") == "relabel":
+        return [verdict, row.get("corrected_gbif_usage_key"), row.get("corrected_scientific_name"),
+                row.get("corrected_at")]
+    return [verdict, None, None, row.get("corrected_at")]
+
+
 def _rows_vision_detections(model: ReportModel):
     for rec in model.records:
         for det in rec.vision_detections:
@@ -934,7 +1063,7 @@ def _rows_vision_detections(model: ReportModel):
                 det.get("gbif_usage_key"), det.get("scientific_name"), det.get("common_name"), det.get("confidence"),
                 det.get("data_source"), det.get("status"),
                 det.get("bbox_x"), det.get("bbox_y"), det.get("bbox_w"), det.get("bbox_h"),
-            ] + _identity_cells(model, det)
+            ] + _identity_cells(model, det) + _review_cells(rec, det)
 
 
 _VERIFICATION_HEADER = [
@@ -1000,7 +1129,7 @@ _AUDIO_HEADER = [
     "detection_id", "gbif_usage_key", "scientific_name", "common_name",
     "confidence", "data_source", "status",
     "identity_key", "identity_scientific_name", "identity_display", "identity_method",
-]
+] + _REVIEW_COLUMNS
 
 
 def _rows_audio(model: ReportModel):
@@ -1018,11 +1147,12 @@ def _rows_audio(model: ReportModel):
                 yield base + [
                     det.get("id"), det.get("gbif_usage_key"), det.get("scientific_name"), det.get("common_name"),
                     det.get("confidence"), det.get("data_source"), det.get("status"),
-                ] + _identity_cells(model, det)
+                ] + _identity_cells(model, det) + _review_cells(rec, det)
         else:
             # An audio event with a clip but no classified taxon still gets a row,
             # so a captured but unresolved sound is never dropped from the record.
-            yield base + [None, None, None, None, None, None, None] + [None] * _IDENTITY_COLUMNS
+            yield base + [None, None, None, None, None, None, None] + [None] * _IDENTITY_COLUMNS + \
+                [None] * len(_REVIEW_COLUMNS)
 
 
 _ENVIRONMENT_HEADER = [
@@ -1102,6 +1232,11 @@ def _rows_analytics(model: ReportModel):
     yield ["species_richness", "", a.get("species_richness"),
            note + "; one identity per species, unresolved labels counted as their own taxa"]
     yield ["unresolved_taxa", "", len(a.get("unresolved_taxa") or []), note]
+    yield ["reviewed_species_richness", "", a.get("reviewed_species_richness"),
+           note + "; after expert review, rejected calls left out, corrected calls counted as the species named, "
+                  "calls not yet reviewed not counted"]
+    for key, value in sorted((a.get("detection_reviews") or {}).items()):
+        yield ["detection_reviews", key, value, note]
     # Verification per gate. The two gates are different claims and are never
     # added into one number.
     split = a.get("verification_by_gate") or {}
@@ -1130,6 +1265,10 @@ def _rows_analytics(model: ReportModel):
         if key in unresolved:
             prov += "; unresolved label, not matched to the taxonomic backbone"
         yield ["taxon_event_counts", label, value, prov]
+    reviewed_names = a.get("reviewed_taxon_display_names", {})
+    for key, value in sorted(a.get("reviewed_taxon_event_counts", {}).items(), key=lambda kv: (-kv[1], kv[0])):
+        yield ["reviewed_taxon_event_counts", reviewed_names.get(key, key), value,
+               note + "; after expert review"]
     for channel, statuses in sorted(a.get("channel_status_counts", {}).items()):
         for status, count in sorted(statuses.items()):
             yield ["channel_status_counts", f"{channel}:{status}", count, note]
@@ -1277,6 +1416,7 @@ def _pdf_safe(text: Any) -> str:
 _COLOR_TEXT = (17, 24, 39)          # near-black: measured facts and headings
 _COLOR_INFERRED = (109, 40, 217)    # violet: inferred and candidate values
 _COLOR_DERIVED = (75, 85, 99)       # gray: derived summaries
+_COLOR_REVIEWED = (21, 128, 61)     # green: an expert's verdict on a model call
 _COLOR_MUTED = (107, 114, 128)      # gray: provenance tags and captions
 _COLOR_RULE = (209, 213, 219)       # light gray: separators
 _COLOR_BANNER = (180, 83, 9)        # amber: the candidate-hypothesis banner
@@ -1347,14 +1487,14 @@ class _ReportPdf:
 
     def _title(self, text: str) -> None:
         self._set("B", 20)
-        self.pdf.multi_cell(self.epw, 9, _pdf_safe(text),
+        self.pdf.multi_cell(self.epw, 9, align="L", text=_pdf_safe(text),
                             new_x=self.XPos.LMARGIN, new_y=self.YPos.NEXT)
         self.pdf.ln(1)
 
     def _section(self, text: str) -> None:
         self.pdf.ln(2)
         self._set("B", 13)
-        self.pdf.multi_cell(self.epw, 7, _pdf_safe(text),
+        self.pdf.multi_cell(self.epw, 7, align="L", text=_pdf_safe(text),
                             new_x=self.XPos.LMARGIN, new_y=self.YPos.NEXT)
         self.pdf.set_draw_color(*_COLOR_RULE)
         y = self.pdf.get_y()
@@ -1363,16 +1503,16 @@ class _ReportPdf:
 
     def _subhead(self, text: str) -> None:
         self._set("B", 10.5)
-        self.pdf.multi_cell(self.epw, 5.5, _pdf_safe(text),
+        self.pdf.multi_cell(self.epw, 5.5, align="L", text=_pdf_safe(text),
                             new_x=self.XPos.LMARGIN, new_y=self.YPos.NEXT)
 
     def _para(self, text: str, color=_COLOR_TEXT, style: str = "", size: float = 9.5) -> None:
         self._set(style, size, color)
-        self.pdf.multi_cell(self.epw, 5, _pdf_safe(text),
+        self.pdf.multi_cell(self.epw, 5, align="L", text=_pdf_safe(text),
                             new_x=self.XPos.LMARGIN, new_y=self.YPos.NEXT)
 
     def _kv(self, label: str, value: str, tag: str = "", inferred: bool = False,
-            derived: bool = False, label_w: float = 55) -> None:
+            derived: bool = False, label_w: float = 55, reviewed: bool = False) -> None:
         """One labeled value line with its provenance tag.
 
         Inferred and derived values are set apart in style and color, so a
@@ -1385,6 +1525,8 @@ class _ReportPdf:
                       new_x=self.XPos.RIGHT, new_y=self.YPos.TOP)
         if inferred:
             color, style = _COLOR_INFERRED, "I"
+        elif reviewed:
+            color, style = _COLOR_REVIEWED, ""
         elif derived:
             color, style = _COLOR_DERIVED, "I"
         else:
@@ -1393,13 +1535,13 @@ class _ReportPdf:
         value_text = _pdf_safe(value)
         if tag:
             value_text = value_text + "  " + tag
-        self.pdf.multi_cell(self.epw - label_w, 5, value_text,
+        self.pdf.multi_cell(self.epw - label_w, 5, value_text, align="L",
                             new_x=self.XPos.LMARGIN, new_y=self.YPos.NEXT)
 
     def _bullet(self, text: str, color=_COLOR_TEXT, style: str = "") -> None:
         self._set(style, 9.5, color)
         self.pdf.cell(4, 5, _pdf_safe("-"), new_x=self.XPos.RIGHT, new_y=self.YPos.TOP)
-        self.pdf.multi_cell(self.epw - 4, 5, _pdf_safe(text),
+        self.pdf.multi_cell(self.epw - 4, 5, _pdf_safe(text), align="L",
                             new_x=self.XPos.LMARGIN, new_y=self.YPos.NEXT)
 
     def _gap(self, height: float = 2) -> None:
@@ -1440,7 +1582,7 @@ class _ReportPdf:
             return
         if caption:
             self._set("I", 8, _COLOR_MUTED)
-            self.pdf.multi_cell(self.epw, 4.5, _pdf_safe(caption),
+            self.pdf.multi_cell(self.epw, 4.5, align="L", text=_pdf_safe(caption),
                                 new_x=self.XPos.LMARGIN, new_y=self.YPos.NEXT)
         self._gap(2)
 
@@ -1469,15 +1611,15 @@ class _ReportPdf:
         # The title and scope, below the band.
         self.pdf.set_xy(self.pdf.l_margin, band_h + 22)
         self._set("B", 26, _COLOR_TEXT)
-        self.pdf.multi_cell(self.epw, 11, _pdf_safe("Environmental monitoring report"),
+        self.pdf.multi_cell(self.epw, 11, align="L", text=_pdf_safe("Environmental monitoring report"),
                             new_x=self.XPos.LMARGIN, new_y=self.YPos.NEXT)
         self._gap(4)
         self._set("B", 13, _COLOR_TEXT)
-        self.pdf.multi_cell(self.epw, 7, _pdf_safe(m.scope_label),
+        self.pdf.multi_cell(self.epw, 7, align="L", text=_pdf_safe(m.scope_label),
                             new_x=self.XPos.LMARGIN, new_y=self.YPos.NEXT)
         self._gap(2)
         self._set("", 10.5, _COLOR_MUTED)
-        self.pdf.multi_cell(self.epw, 6, _pdf_safe(_describe_window(m)),
+        self.pdf.multi_cell(self.epw, 6, align="L", text=_pdf_safe(_describe_window(m)),
                             new_x=self.XPos.LMARGIN, new_y=self.YPos.NEXT)
 
         # A footer block near the bottom of the cover with the generation stamp.
@@ -1487,10 +1629,10 @@ class _ReportPdf:
         self._gap(3)
         gen_local = _format_local(m.generated_at_utc, _display_tz(m))
         self._set("", 9, _COLOR_MUTED)
-        self.pdf.multi_cell(self.epw, 5, _pdf_safe(f"Generated {gen_local}"),
+        self.pdf.multi_cell(self.epw, 5, align="L", text=_pdf_safe(f"Generated {gen_local}"),
                             new_x=self.XPos.LMARGIN, new_y=self.YPos.NEXT)
-        self.pdf.multi_cell(self.epw, 5,
-                            _pdf_safe(f"Times shown in {m.display_timezone}; stored data is UTC. "
+        self.pdf.multi_cell(self.epw, 5, align="L",
+                            text=_pdf_safe(f"Times shown in {m.display_timezone}; stored data is UTC. "
                                       "Generated offline on the desktop from the local record."),
                             new_x=self.XPos.LMARGIN, new_y=self.YPos.NEXT)
 
@@ -1502,7 +1644,13 @@ class _ReportPdf:
         self._para(_summary_narrative(self.model))
         self._gap(2)
         self._figure("detection_timeline", "Events recorded across the reporting window.")
-        self._figure("species_composition", "The taxa recorded, ranked by how many events each appeared in.")
+        reviewed = bool((self.model.analytics or {}).get("reviewed_taxon_event_counts"))
+        self._figure("species_composition",
+                     "The taxa confirmed by expert review, ranked by how many events each appeared in. Rejected "
+                     "calls are left out and corrected calls count as the species the expert named."
+                     if reviewed else
+                     "The taxa the detection models called, ranked by how many events each appeared in. No "
+                     "call has been reviewed by an expert yet.")
         self._figure("confidence_distribution",
                      "How confident the detection models were, across every detection in scope.")
         self._figure("verification_summary",
@@ -1527,6 +1675,9 @@ class _ReportPdf:
                      color=_COLOR_INFERRED, style="I")
         self._bullet("candidate (longitudinal pass): a hypothesis, never an established finding.",
                      color=_COLOR_INFERRED, style="I")
+        self._bullet("reviewed (expert): a person's verdict on a model's call, confirming it, correcting "
+                     "it to another species, or rejecting it. It sits beside the call and never "
+                     "overwrites it.", color=_COLOR_REVIEWED)
         self._bullet("derived: a summary computed from the records in this report.",
                      color=_COLOR_DERIVED, style="I")
         self._gap(2)
@@ -1535,7 +1686,9 @@ class _ReportPdf:
         self._subhead("At a glance")
         self._kv("Stations in scope", str(len(m.stations)), derived=True)
         self._kv("Events", str(a.get("total_events", 0)), derived=True)
-        self._kv("Distinct taxa", _richness_text(a), derived=True)
+        self._kv("Taxa the models called", _richness_text(a), derived=True)
+        self._kv("Taxa after expert review", _reviewed_richness_text(a), derived=True)
+        self._kv("Detections reviewed", _review_counts_text(a), derived=True)
         self._kv("Verified events", _verified_text(a), derived=True)
         self._kv("Candidate hypotheses", str(len(m.patterns)), inferred=True)
 
@@ -1558,6 +1711,8 @@ class _ReportPdf:
                     f"{name} (confidence {_num(det.get('confidence'))})",
                     tag=tag,
                 )
+                self._kv("Expert review", _review_text(rec, det, self.model.taxa),
+                         tag="[reviewed (expert)]", reviewed=True)
             self._verification_block(rec)
             self._interpretation_block(rec)
             self._rule()
@@ -1589,6 +1744,8 @@ class _ReportPdf:
                 tag = _provenance_tag(det.get("data_source"), det.get("status"))
                 self._kv("Sound identified as",
                          f"{_taxon_name(det, self.model.taxa)} (confidence {_num(det.get('confidence'))})", tag=tag)
+                self._kv("Expert review", _review_text(rec, det, self.model.taxa),
+                         tag="[reviewed (expert)]", reviewed=True)
             if not rec.audio_detections:
                 self._para("Captured sound was not resolved to a taxon.", color=_COLOR_MUTED, style="I")
             if o.get("trigger_source") == "audio":
@@ -1623,7 +1780,9 @@ class _ReportPdf:
             "rate is not asserted here.", color=_COLOR_MUTED)
         self._gap(1)
         self._kv("Total events", str(a.get("total_events", 0)), derived=True)
-        self._kv("Distinct taxa (richness)", _richness_text(a), derived=True)
+        self._kv("Taxa the models called", _richness_text(a), derived=True)
+        self._kv("Taxa after expert review", _reviewed_richness_text(a), derived=True)
+        self._kv("Detections reviewed", _review_counts_text(a), derived=True)
         self._kv("Verified events", _verified_text(a), derived=True)
         span = f"{_format_local(a.get('earliest_event_utc'), _display_tz(self.model))}" \
                f"  to  {_format_local(a.get('latest_event_utc'), _display_tz(self.model))}"
@@ -1643,8 +1802,17 @@ class _ReportPdf:
         labels = a.get("taxon_labels", {})
         unresolved = set(a.get("unresolved_taxa") or [])
         kept = set(a.get("kept_taxa") or [])
+        reviewed_counts = a.get("reviewed_taxon_event_counts", {})
+        reviewed_names = a.get("reviewed_taxon_display_names", {})
+        if reviewed_counts:
+            self._subhead("Events per taxon after expert review")
+            self._para(
+                "Rejected calls are left out and corrected calls count as the species the expert named. "
+                "Calls not yet reviewed are not counted here.", color=_COLOR_MUTED, size=8.5)
+            for key, value in sorted(reviewed_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+                self._bullet(f"{reviewed_names.get(key, key)}: {value}", color=_COLOR_DERIVED, style="I")
         if counts:
-            self._subhead("Events per taxon")
+            self._subhead("Events per taxon as the models called them")
             self._para(
                 "One identity per species: labels from different models that name the same species "
                 "are counted together, with the labels as written shown after each. A label that "
@@ -1773,7 +1941,7 @@ class _ReportPdf:
                        color=_COLOR_MUTED)
             return
         self._set("B", 9.5, _COLOR_BANNER)
-        self.pdf.multi_cell(self.epw, 5, _pdf_safe(
+        self.pdf.multi_cell(self.epw, 5, align="L", text=_pdf_safe(
             "Every item in this section is a candidate hypothesis. None is an "
             "established finding. Each rests only on the events listed with it."),
             new_x=self.XPos.LMARGIN, new_y=self.YPos.NEXT)
@@ -1786,7 +1954,7 @@ class _ReportPdf:
     def _pattern_card(self, prec: PatternRecord, tz: tzinfo) -> None:
         p = prec.pattern
         self._set("B", 9, _COLOR_BANNER)
-        self.pdf.multi_cell(self.epw, 5, _pdf_safe(HYPOTHESIS_BANNER),
+        self.pdf.multi_cell(self.epw, 5, align="L", text=_pdf_safe(HYPOTHESIS_BANNER),
                             new_x=self.XPos.LMARGIN, new_y=self.YPos.NEXT)
         ptype = PATTERN_TYPE_LABELS.get(p.get("pattern_type"), p.get("pattern_type") or "pattern")
         self._subhead(_pdf_safe(ptype))
@@ -1956,7 +2124,10 @@ def _describe_window(model: ReportModel) -> str:
     tz = _display_tz(model)
     left = _format_local(start, tz) if start else "the earliest record"
     right = _format_local(end, tz) if end else "the latest record"
-    return f"Window: {left}  to  {right}"
+    if end:
+        # The end is exclusive: an event at that instant belongs to the next window.
+        return f"Window: from {left} up to {right}, the end not included"
+    return f"Window: from {left} to {right}"
 
 
 def _richness_text(a: dict) -> str:
@@ -1969,6 +2140,27 @@ def _richness_text(a: dict) -> str:
     return (f"{richness}, one identity per species; {unresolved} unresolved {word} not matched to the "
             f"taxonomic backbone {'is' if unresolved == 1 else 'are'} counted as {'its' if unresolved == 1 else 'their'} own "
             f"{'entry' if unresolved == 1 else 'entries'}")
+
+
+def _reviewed_richness_text(a: dict) -> str:
+    """Distinct taxa once expert verdicts are applied, or why there is no figure yet."""
+    rc = a.get("detection_reviews") or {}
+    judged = int(rc.get("confirmed", 0)) + int(rc.get("corrected", 0)) + int(rc.get("rejected", 0))
+    if not judged:
+        return "no detection has been reviewed by an expert yet"
+    text = str(int(a.get("reviewed_species_richness") or 0))
+    if rc.get("not_reviewed"):
+        text += f"; {rc['not_reviewed']} detections not yet reviewed are not counted"
+    return text
+
+
+def _review_counts_text(a: dict) -> str:
+    """How the detections in scope stand with the expert."""
+    rc = a.get("detection_reviews") or {}
+    total = sum(int(rc.get(k, 0)) for k in ("confirmed", "corrected", "rejected", "not_reviewed"))
+    judged = total - int(rc.get("not_reviewed", 0))
+    return (f"{judged} of {total}: {rc.get('confirmed', 0)} confirmed, {rc.get('corrected', 0)} corrected to "
+            f"another species, {rc.get('rejected', 0)} rejected")
 
 
 def _verified_text(a: dict) -> str:
@@ -2006,9 +2198,18 @@ def _summary_narrative(model: ReportModel) -> str:
     vis = split.get("visual") or {}
     aud = split.get("audio") or {}
 
-    names = a.get("taxon_display_names") or {}
-    counts = a.get("taxon_event_counts") or {}
-    top = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:3]
+    # The most frequent taxa are read from the reviewed record when there is one,
+    # so a call an expert rejected is never presented as a frequent species.
+    reviewed_counts = a.get("reviewed_taxon_event_counts") or {}
+    if reviewed_counts:
+        names = a.get("reviewed_taxon_display_names") or {}
+        counts = reviewed_counts
+        top_phrase = "Among the records confirmed by expert review, the most frequent were"
+    else:
+        names = a.get("taxon_display_names") or {}
+        counts = a.get("taxon_event_counts") or {}
+        top_phrase = "The detection models called most often"
+    top = sorted(counts.items(), key=lambda kv: (-kv[1], str(names.get(kv[0], kv[0]))))[:3]
     top_names = [str(names.get(k, k)) for k, _ in top]
 
     event_word = "event" if total == 1 else "events"
@@ -2020,8 +2221,22 @@ def _summary_narrative(model: ReportModel) -> str:
                       f" not matched to the taxonomic backbone")
     parts = [
         f"Across this window, Audtheia recorded {total} {event_word} at {model.scope_label}, "
-        f"comprising {vision} visual and {audio} acoustic detections spanning {taxa_text}."
+        f"comprising {vision} visual and {audio} acoustic detections, in which the detection models "
+        f"called {taxa_text}."
     ]
+    rc = a.get("detection_reviews") or {}
+    judged = int(rc.get("confirmed", 0)) + int(rc.get("corrected", 0)) + int(rc.get("rejected", 0))
+    if judged:
+        detections_total = judged + int(rc.get("not_reviewed", 0))
+        reviewed_richness = int(a.get("reviewed_species_richness") or 0)
+        sentence = (f"An expert reviewed {judged} of {detections_total} detections, confirming "
+                    f"{rc.get('confirmed', 0)}, correcting {rc.get('corrected', 0)} to another species and "
+                    f"rejecting {rc.get('rejected', 0)}; after that review, {reviewed_richness} "
+                    f"{'taxon is' if reviewed_richness == 1 else 'taxa are'} confirmed")
+        if rc.get("not_reviewed"):
+            sentence += (f", and {rc['not_reviewed']} "
+                         f"{'detection is' if rc['not_reviewed'] == 1 else 'detections are'} not yet reviewed")
+        parts.append(sentence + ".")
     if vis.get("total"):
         configured = bool((model.verification_context or {}).get("verifier_configured"))
         not_run = int(vis.get("not_run", 0)) + (0 if configured else int(vis.get("pending", 0)))
@@ -2053,7 +2268,7 @@ def _summary_narrative(model: ReportModel) -> str:
                      "the field station's own calls.")
     if top_names:
         joined = ", ".join(top_names[:-1]) + (", and " + top_names[-1] if len(top_names) > 1 else top_names[0])
-        parts.append(f"The most frequently recorded were {joined}.")
+        parts.append(f"{top_phrase} {joined}.")
 
     n_patterns = len(model.patterns or [])
     if n_patterns:

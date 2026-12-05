@@ -5347,6 +5347,15 @@
 
   function reportForm() {
     var form = el("form", { class: "report-form" });
+    // The station the report covers, chosen here and shown, so a report is never
+    // scoped by a choice made on another tab.
+    var stationSel = el("select", { "aria-label": "Station" });
+    stationSel.appendChild(el("option", { value: "", text: "All stations" }));
+    apiGet("/stations").then(function (list) {
+      (list || []).forEach(function (st) {
+        stationSel.appendChild(el("option", { value: st.id, text: st.station_name || st.id }));
+      });
+    }).catch(function () {});
     var start = el("input", { type: "date", "aria-label": "Start date" });
     var end = el("input", { type: "date", "aria-label": "End date" });
     // Format choice: pick the polished PDF, the raw CSV data bundle, or both.
@@ -5356,6 +5365,7 @@
     var csvBox = el("input", { type: "checkbox", "aria-label": "CSV data bundle" });
     var submit = el("button", { type: "submit", class: "btn btn-primary", text: "Generate report" });
     var note = el("span", { class: "form-note" });
+    form.appendChild(el("label", { class: "filter-field" }, [el("span", { text: "Station" }), stationSel]));
     form.appendChild(el("label", { class: "filter-field" }, [el("span", { text: "From" }), start]));
     form.appendChild(el("label", { class: "filter-field" }, [el("span", { text: "To" }), end]));
     form.appendChild(el("label", { class: "filter-field" }, [pdfBox, el("span", { text: "PDF report" })]));
@@ -5369,17 +5379,50 @@
       if (pdfBox.checked) { formats.push("pdf"); }
       if (csvBox.checked) { formats.push("csv"); }
       if (!formats.length) { note.textContent = "Choose at least one format: PDF, CSV, or both."; return; }
+      if (start.value && end.value && end.value < start.value) {
+        note.textContent = "The end date is before the start date.";
+        return;
+      }
       submit.disabled = true;
-      note.textContent = "Requesting generation.";
-      apiSend("/reports", "POST", {
-        station_id: state.stationId || null,
-        start: start.value || null,
-        end: end.value || null,
-        formats: formats
-      }).then(function (r) {
-        note.textContent = r.note || "Generation started.";
-        submit.disabled = false;
-        window.setTimeout(loaders.reports, 1500);
+      note.textContent = "Generating the report.";
+      // The To date includes its whole day, so the window sent ends at the start
+      // of the following day.
+      var endExclusive = null;
+      if (end.value) {
+        var d = new Date(end.value + "T00:00:00Z");
+        d.setUTCDate(d.getUTCDate() + 1);
+        endExclusive = d.toISOString().slice(0, 10);
+      }
+      apiGet("/reports").then(function (before) {
+        var known = {};
+        ((before && before.bundles) || []).forEach(function (b) { known[b.name] = true; });
+        return apiSend("/reports", "POST", {
+          station_id: stationSel.value || null,
+          start: start.value || null,
+          end: endExclusive,
+          formats: formats
+        }).then(function () {
+          // The report is built in the background; the list is read again until
+          // the new one appears, for up to three minutes.
+          var tries = 0;
+          function check() {
+            tries += 1;
+            apiGet("/reports").then(function (r) {
+              var fresh = ((r && r.bundles) || []).some(function (b) { return !known[b.name]; });
+              if (fresh) {
+                note.textContent = "The report is ready below.";
+                submit.disabled = false;
+                loaders.reports();
+              } else if (tries < 60) {
+                window.setTimeout(check, 3000);
+              } else {
+                note.textContent = "The report is taking longer than usual. It will appear below when it is ready.";
+                submit.disabled = false;
+              }
+            }).catch(function () { if (tries < 60) { window.setTimeout(check, 3000); } });
+          }
+          window.setTimeout(check, 2000);
+        });
       }).catch(function (e) {
         note.textContent = "Could not start generation: " + e.message;
         submit.disabled = false;
@@ -6632,8 +6675,23 @@
     return el("div", { class: "storage-bar", "aria-hidden": "true" }, [fill]);
   }
 
+  // A folder size still being measured in the background reads as such, never
+  // as unknown.
+  function sizeOrMeasuring(size, measuring) {
+    if ((size === null || size === undefined) && measuring) { return "measuring"; }
+    return fmtBytes(size);
+  }
+
   function renderStorageStatus(host, s) {
     clear(host);
+    if (s && s.measuring) {
+      // The server is measuring the data folders; read again until it is done.
+      setTimeout(function () {
+        if (!host.isConnected) { return; }
+        apiGet("/storage").then(function (ns) { if (host.isConnected) { renderStorageStatus(host, ns); } })
+          .catch(function () {});
+      }, 3000);
+    }
     var disk = s.disk || {};
     if (disk.total) {
       host.appendChild(el("p", { class: "settings-desc", text: "Drive that holds your Audtheia data" }));
@@ -6644,8 +6702,8 @@
     }
     host.appendChild(metricRow([
       metricCard("Database", fmtBytes((s.database || {}).size)),
-      metricCard("Captured data", fmtBytes((s.data || {}).size)),
-      metricCard("Reports", fmtBytes((s.reports || {}).size)),
+      metricCard("Captured data", sizeOrMeasuring((s.data || {}).size, s.measuring)),
+      metricCard("Reports", sizeOrMeasuring((s.reports || {}).size, s.measuring)),
       metricCard("Awaiting sync", fmtNum(s.total_unsynced))
     ]));
     if (s.total_unsynced) {

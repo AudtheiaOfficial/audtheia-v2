@@ -119,18 +119,31 @@ def _save(plt, fig, out: Path, name: str) -> Path:
 
 
 def _species_composition(plt, model, out: Path) -> Optional[Path]:
-    """Top taxa by the number of events each was recorded in."""
-    counts = (model.analytics or {}).get("taxon_event_counts") or {}
-    names = (model.analytics or {}).get("taxon_display_names") or {}
+    """Top taxa by the number of events each was recorded in.
+
+    Once an expert has reviewed any call, the chart shows the reviewed record:
+    rejected calls are left out and corrected calls count as the species the
+    expert named, so a call the expert rejected is never drawn as a species.
+    """
+    a = model.analytics or {}
+    reviewed = a.get("reviewed_taxon_event_counts") or {}
+    if reviewed:
+        counts, names = reviewed, a.get("reviewed_taxon_display_names") or {}
+        title = "Species confirmed by expert review, by number of events"
+    else:
+        counts, names = a.get("taxon_event_counts") or {}, a.get("taxon_display_names") or {}
+        title = "Species called by the detection models, by number of events"
     if not counts:
         return None
-    top = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:10]
-    labels = [str(names.get(k, k))[:34] for k, _ in top][::-1]
+    top = sorted(counts.items(), key=lambda kv: (-kv[1], str(names.get(kv[0], kv[0]))))[:10]
+    # A name is never cut short: the common name, when there is one, goes on its
+    # own line under the scientific name.
+    labels = [str(names.get(k, k)).replace(" (", "\n(", 1) for k, _ in top][::-1]
     values = [v for _, v in top][::-1]
 
-    fig, ax = plt.subplots(figsize=(_FIG_W, max(1.8, 0.42 * len(labels) + 0.8)))
+    fig, ax = plt.subplots(figsize=(_FIG_W, max(1.8, 0.55 * len(labels) + 0.8)))
     ax.barh(labels, values, color=_TEAL, height=0.66)
-    ax.set_title("Species recorded, by number of events", fontsize=10, loc="left", pad=8)
+    ax.set_title(title, fontsize=10, loc="left", pad=8)
     ax.set_xlabel("events")
     _style_axes(ax)
     for i, v in enumerate(values):
@@ -154,7 +167,7 @@ def _detection_timeline(plt, model, out: Path) -> Optional[Path]:
 
     fig, ax = plt.subplots(figsize=(_FIG_W, 2.4))
     ax.bar(xs, ys, color=_AMBER, width=0.7)
-    ax.set_title("Detections over time", fontsize=10, loc="left", pad=8)
+    ax.set_title("Events over time", fontsize=10, loc="left", pad=8)
     ax.set_ylabel("events")
     _style_axes(ax)
     if len(xs) > 12:
@@ -213,17 +226,31 @@ def _verification_summary(plt, model, out: Path) -> Optional[Path]:
     if not rows:
         return None
 
-    fig, axes = plt.subplots(len(rows), 1, figsize=(_FIG_W, 0.9 + 0.75 * len(rows)), squeeze=False)
-    for ax, (label, segments, total) in zip(axes[:, 0], rows):
+    # One panel with a bar per gate. Each segment carries its count, and the key
+    # sits below the panel, so it never covers a bar or the axis.
+    fig, ax = plt.subplots(figsize=(_FIG_W, 1.3 + 0.6 * len(rows)))
+    labels = [label for label, _, _ in rows][::-1]
+    keyed: dict = {}
+    widest = max(total for _, _, total in rows)
+    for y, (label, segments, total) in enumerate(rows[::-1]):
         left = 0
         for name, value, color in segments:
             if value <= 0:
                 continue
-            ax.barh([label], [value], left=[left], color=color, height=0.5, label=f"{name} ({value})")
+            bar = ax.barh([y], [value], left=[left], color=color, height=0.5,
+                          edgecolor="white", linewidth=0.8)
+            keyed.setdefault((name, color), bar)
+            if value >= widest * 0.06:
+                ax.text(left + value / 2, y, str(value), va="center", ha="center", fontsize=8,
+                        color="white" if color != _GRID else _INK)
             left += value
-        ax.set_xlim(0, total)
-        _style_axes(ax)
-        ax.legend(loc="lower right", frameon=False, fontsize=7, ncol=3, bbox_to_anchor=(1.0, -0.75))
-    axes[0, 0].set_title("Verification by gate", fontsize=10, loc="left", pad=8)
-    fig.tight_layout()
+    ax.set_yticks(range(len(labels)))
+    ax.set_yticklabels(labels)
+    ax.set_xlim(0, widest)
+    ax.set_xlabel("events")
+    _style_axes(ax)
+    ax.set_title("Verification by gate", fontsize=10, loc="left", pad=8)
+    fig.legend([bar for bar in keyed.values()], [name for name, _ in keyed.keys()],
+               loc="lower center", ncol=min(3, len(keyed)), frameon=False, fontsize=7.5)
+    fig.tight_layout(rect=(0, 0.16 + 0.04 * ((len(keyed) - 1) // 3), 1, 1))
     return _save(plt, fig, out, "verification_summary")

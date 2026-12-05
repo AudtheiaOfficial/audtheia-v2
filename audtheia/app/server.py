@@ -1815,25 +1815,85 @@ def _latest_channel_readings(db, station_id) -> dict:
     return latest
 
 
+_DIR_SIZE_CACHE: dict = {}
+_DIR_SIZE_TTL_SECONDS = 60.0
+
+
 def _dir_size(path: Path) -> Optional[int]:
     """Total size in bytes of every file under a directory, or None if unreadable.
 
     A missing directory reports zero, which is the honest figure before any data
-    has been captured.
+    has been captured. The walk reads each folder once with os.scandir, whose
+    entries already carry their sizes on Windows, instead of asking the disk
+    about every file separately; a data folder of tens of thousands of saved
+    frames on an external drive took minutes the old way. A result is reused
+    for a minute, so reopening the storage panel does not walk the drive again.
     """
+    import os
+    import time
+
+    key = str(path)
+    now = time.monotonic()
     if not path.exists():
+        _DIR_SIZE_CACHE[key] = (now, 0)
         return 0
+    cached = _DIR_SIZE_CACHE.get(key)
+    if cached is not None and now - cached[0] < _DIR_SIZE_TTL_SECONDS:
+        return cached[1]
     total = 0
+    stack = [key]
     try:
-        for entry in path.rglob("*"):
+        while stack:
+            folder = stack.pop()
             try:
-                if entry.is_file():
-                    total += entry.stat().st_size
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                total += entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            continue
             except OSError:
                 continue
     except Exception:  # noqa: BLE001 - an unreadable tree reports unknown, not an error
         return None
+    _DIR_SIZE_CACHE[key] = (now, total)
     return total
+
+
+_DIR_SIZE_RUNNING: set = set()
+_dir_size_lock = threading.Lock()
+
+
+def _dir_size_in_background(path: Path) -> tuple:
+    """(size, measuring): a folder's size without making the caller wait for it.
+
+    A fresh measurement is returned at once. Otherwise the folder is measured in
+    a background thread and the last known size, or None before the first
+    measurement, is returned with measuring True, so a page asking for storage
+    figures never waits on a walk of a large data folder.
+    """
+    import time
+
+    key = str(path)
+    cached = _DIR_SIZE_CACHE.get(key)
+    if cached is not None and time.monotonic() - cached[0] < _DIR_SIZE_TTL_SECONDS:
+        return cached[1], False
+    with _dir_size_lock:
+        if key not in _DIR_SIZE_RUNNING:
+            _DIR_SIZE_RUNNING.add(key)
+
+            def _measure() -> None:
+                try:
+                    _dir_size(path)
+                finally:
+                    with _dir_size_lock:
+                        _DIR_SIZE_RUNNING.discard(key)
+
+            threading.Thread(target=_measure, name="audtheia-dir-size", daemon=True).start()
+    return (cached[1] if cached is not None else None), True
 
 
 def _list_report_bundles(reports_dir: Path) -> list:
@@ -4500,7 +4560,8 @@ def create_app(settings, database):
         stations = _station_ids_for(station_id)
         try:
             for sid in stations:
-                result = DesktopStation.build(settings, station_id=sid).apply_skills()
+                # Skills and quality control use no model, so nothing is loaded for them.
+                result = DesktopStation.build_capture(settings, station_id=sid).apply_skills()
                 scanned += result["scanned"]
                 flags += result["flags"]
         except Exception as exc:  # noqa: BLE001 - reported as a clear client error
@@ -4643,7 +4704,8 @@ def create_app(settings, database):
         stations = _station_ids_for(station_id)
         try:
             for sid in stations:
-                finalized += DesktopStation.build(settings, station_id=sid).qc_pending()
+                # Quality control uses no model, so nothing is loaded for it.
+                finalized += DesktopStation.build_capture(settings, station_id=sid).qc_pending()
         except Exception as exc:  # noqa: BLE001 - reported as a clear client error
             raise HTTPException(status_code=422, detail=f"could not run quality control: {exc}") from exc
         return {
@@ -4659,11 +4721,25 @@ def create_app(settings, database):
             raise HTTPException(status_code=403, detail="processing runs on the desktop; this node is not the desktop.")
         from audtheia.app.orchestrator import DesktopStation
 
+        from audtheia.analysis.verify import ELIGIBLE_QC_STATES
+
         verified = 0
         stations = _station_ids_for(station_id)
+        # Only stations with an event waiting are built, and they share the
+        # models they load, so a run never loads the verification model from
+        # disk for a station with nothing to verify, nor twice in one run.
+        waiting = set()
+        for sid in stations:
+            for obs in db.list_observations(station_id=sid):
+                if obs.get("qc_state") in ELIGIBLE_QC_STATES and db.get_observation_verification(obs["id"]) is None:
+                    waiting.add(sid)
+                    break
+        shared: dict = {}
         try:
             for sid in stations:
-                verified += DesktopStation.build(settings, station_id=sid).verify_pending()
+                if sid not in waiting:
+                    continue
+                verified += DesktopStation.build(settings, station_id=sid, shared=shared).verify_pending()
         except Exception as exc:  # noqa: BLE001 - reported as a clear client error
             raise HTTPException(status_code=422, detail=f"could not run verification: {exc}") from exc
         # The desktop verifier is a single installation-wide model, so it gives a
@@ -4804,9 +4880,10 @@ def create_app(settings, database):
         if groups and not (visual_ready or sound_ready):
             raise HTTPException(status_code=409, detail=no_model)
         totals = {"verified": 0, "unverified": 0, "skipped": 0}
+        shared: dict = {}
         for sid, ids in groups.items():
             try:
-                station = DesktopStation.build(settings, station_id=sid)
+                station = DesktopStation.build(settings, station_id=sid, shared=shared)
             except Exception as exc:  # noqa: BLE001 - reported as a clear client error
                 raise HTTPException(status_code=422, detail=f"could not prepare verification: {exc}") from exc
             if not (station.verifier_configured or station.acoustic_verifier_configured):
@@ -4852,7 +4929,9 @@ def create_app(settings, database):
         if not stations:
             raise HTTPException(status_code=422, detail="configure a station first; the longitudinal pass needs the record a station produces.")
         try:
-            result = DesktopStation.build(settings, station_id=stations[0]).dream_once()
+            # The pass narrates with the language model and verifies nothing, so the
+            # verification models are not loaded for it.
+            result = DesktopStation.build(settings, station_id=stations[0], verifiers=False).dream_once()
         except Exception as exc:  # noqa: BLE001 - reported as a clear client error
             raise HTTPException(status_code=422, detail=f"could not run the longitudinal pass: {exc}") from exc
         narration = bool(_active_llm_name(settings))
@@ -5218,12 +5297,15 @@ def create_app(settings, database):
         except Exception:  # noqa: BLE001 - a store without the syncable tables reports none
             unsynced = {}
 
+        data_size, data_measuring = _dir_size_in_background(data_dir)
+        reports_size, reports_measuring = _dir_size_in_background(reports_dir)
         return {
             "role": settings.node_role,
             "disk": disk,
             "database": {"path": str(db_path), "size": db_size},
-            "data": {"path": str(data_dir), "size": _dir_size(data_dir)},
-            "reports": {"path": str(reports_dir), "size": _dir_size(reports_dir)},
+            "data": {"path": str(data_dir), "size": data_size},
+            "reports": {"path": str(reports_dir), "size": reports_size},
+            "measuring": bool(data_measuring or reports_measuring),
             "unsynced": unsynced,
             "total_unsynced": sum(unsynced.values()) if unsynced else 0,
             "note": "syncing and cleaning a field station's buffer run when a Pi is connected.",

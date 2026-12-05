@@ -9,6 +9,34 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ### Fixed
 
+- **Reports show the expert's verdict and count the reviewed record.** A report
+  counted every species a detection model called, including calls an expert
+  had rejected, ranked them as the most frequent species and drew them in the
+  species chart, and never showed the expert's verdict on an event. Each call
+  now carries its verdict, as confirmed, corrected to a named species,
+  rejected, or not yet reviewed, tagged as reviewed by an expert. The summary,
+  At a glance and Analytics give the species the models called and the species
+  confirmed after review apart, with the review tallies; the most frequent
+  species and the species chart come from the reviewed record. The CSV bundle
+  carries the verdict beside each call and the reviewed counts. A whole-event
+  verdict on several calls counts for none of them, as model trust reads it.
+- **Reports are scoped and dated as chosen.** The Reports page offers a station
+  choice, where it had silently used a station chosen elsewhere; the To date
+  includes its whole day; the report states that its end is not included; and
+  the page says when the report is ready instead of showing a server note.
+- **Report layout.** Text is left-aligned, where justified lines stretched
+  species names with wide gaps; species names in the chart are never cut short;
+  the verification chart's key no longer covers its bars or axis; and the
+  timeline is titled as the events it counts.
+- **Verification loads its model once.** Run verification built every station
+  and loaded the desktop verification model from disk for each, even with
+  nothing to verify. Only stations with an event waiting are built now, and
+  they share the models they load; re-verify shares them too. Finalize quality
+  control, skills and the longitudinal pass load no verification model.
+- **The storage panel answers at once.** It measured the data folder by asking
+  the disk about every saved frame before answering, which took minutes on an
+  external drive. Folders are now measured in the background, read once per
+  folder, and the panel shows them as measuring until the figure arrives.
 - **A box is never stored under a bare class number.** A detection model can
   output more classes than its labels name; RF-DETR sizes its output to the
   largest class id plus one. A box whose top class had no name was stored with

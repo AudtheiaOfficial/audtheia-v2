@@ -160,7 +160,7 @@ The sidebar keeps things organized:
 - **Brain**: three areas, the models and their accumulated memory; learning, fine-tuning, and audit logs; and reusable skills that add site-specific rules.
 - **GPS**: the map of detection locations, survey paths, and site boundaries.
 - **Analytics**: species richness over time, environmental trends, diversity metrics, and anomaly flags surfaced as candidate patterns.
-- **Reports**: scheduled and on-demand PDF and CSV reports, every value labeled by its provenance and its data source disclosed.
+- **Reports**: scheduled and on-demand PDF and CSV reports for one station or all of them, every value labeled by its provenance and its data source disclosed. Each call a model made is shown with the expert's verdict on it, and species are counted both as the models called them and as they stand after expert review, so a rejected call is never presented as a recorded species. The To date includes its whole day.
 - **Settings**: color scheme, station management, sensor and capture configuration, the capture source, model paths, schedules, credentials, and a built-in guide.
 
 ## Configuration

@@ -132,25 +132,45 @@ class DesktopStation:
     # -- construction ----------------------------------------------------
 
     @classmethod
-    def build(cls, settings, *, station_id: Optional[str] = None) -> "DesktopStation":
+    def build(cls, settings, *, station_id: Optional[str] = None,
+              shared: Optional[dict] = None, verifiers: bool = True) -> "DesktopStation":
         """Wire a desktop station from configuration and the real backends.
 
         The verification model is loaded when present; when it is not, a verifier
         that finds nothing is used so the pipeline still runs. The interpreter and
         the dream narrator and clusterer default to the no-language-model path.
+
+        shared, when given, is a dictionary the caller keeps across several
+        builds, so stations built in one run share each loaded model instead of
+        loading it again from disk for every station. A visual verifier is
+        shared between stations that use the same one. verifiers False leaves
+        both verification models out, for work such as the longitudinal pass
+        that never verifies.
         """
+        from audtheia.inference import visual_verifiers
+
         station = cls._resolve_station(settings, station_id)
         db = Database(settings.db_path(), **settings.database_kwargs())
-        verifier = cls._build_verifier(settings, station)
-        interpreter, narrator = cls._build_llm_backends(settings)
+        cache = shared if shared is not None else {}
+        if "llm" not in cache:
+            cache["llm"] = cls._build_llm_backends(settings)
+        interpreter, narrator = cache["llm"]
+        if not verifiers:
+            return cls(settings=settings, station=station, db=db, verifier=NullVerifier(),
+                       interpreter=interpreter, narrator=narrator)
+        visual_key = ("visual", visual_verifiers.choice(settings, station))
+        if visual_key not in cache:
+            cache[visual_key] = cls._build_verifier(settings, station)
+        if "acoustic" not in cache:
+            cache["acoustic"] = cls._build_acoustic_verifier(settings)
         return cls(
             settings=settings,
             station=station,
             db=db,
-            verifier=verifier,
+            verifier=cache[visual_key],
             interpreter=interpreter,
             narrator=narrator,
-            acoustic_verifier=cls._build_acoustic_verifier(settings),
+            acoustic_verifier=cache["acoustic"],
         )
 
     @classmethod
